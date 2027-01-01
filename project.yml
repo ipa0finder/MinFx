@@ -1,0 +1,37 @@
+name: MinFx
+options:
+  bundleIdPrefix: com.minfx
+  deploymentTarget: { iOS: "16.0" }
+targets:
+  MinFx:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - { path: CREDITS.md, buildPhase: resources }
+      - { path: Vendor/MoltenVK-LICENSE.txt, buildPhase: resources }
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: MinFx
+        UILaunchScreen: {}
+        UIFileSharingEnabled: true
+    dependencies:
+      - { framework: Vendor/ncnn.xcframework, embed: false }
+      - { framework: Vendor/glslang.xcframework, embed: false }
+      - { framework: Vendor/openmp.xcframework, embed: false }
+      - { framework: Vendor/MoltenVK.xcframework, embed: true, codeSign: false }
+      - sdk: Metal.framework
+      - sdk: IOSurface.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreGraphics.framework
+      - sdk: libc++.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.minfx.app
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Engine/MinFx-Bridging-Header.h
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        GCC_ENABLE_CPP_RTTI: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    scheme: {}
