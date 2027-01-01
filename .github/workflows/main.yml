@@ -1,0 +1,108 @@
+name: MinFx IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  NCNN: "20261020"
+  NCNN_SHA: 90a0d963d352404942b92e079b830031e688bdf0f8065f61ca3502e75e9d0392
+  MVK: v1.4.0
+  RIFE_MODEL: rife-v4.6
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stage frameworks
+        run: |
+          set -euo pipefail
+          test -f project.yml || { echo "::error::project.yml not found at repo root"; exit 1; }
+          mkdir -p Vendor tmp/ncnn
+
+          curl -fL --retry 3 -o tmp/ncnn.zip \
+            "https://github.com/Tencent/ncnn/releases/download/$NCNN/ncnn-$NCNN-apple-vulkan.zip"
+          echo "$NCNN_SHA  tmp/ncnn.zip" | shasum -a 256 -c
+          unzip -q tmp/ncnn.zip -d tmp/ncnn
+          find tmp/ncnn -type d -name '*.xcframework' -prune -exec cp -R {} Vendor/ \;
+
+          curl -fL --retry 3 -o tmp/mvk.tar \
+            "https://github.com/KhronosGroup/MoltenVK/releases/download/$MVK/MoltenVK-ios.tar"
+          tar -xf tmp/mvk.tar -C tmp
+          cp -R "$(find tmp -type d -path '*dynamic/MoltenVK.xcframework' -print -quit)" Vendor/
+          cp "$(find tmp/MoltenVK -name LICENSE -print -quit)" Vendor/MoltenVK-LICENSE.txt
+
+      - name: Verify frameworks
+        run: |
+          set -euo pipefail
+          for name in ncnn glslang openmp MoltenVK; do
+            slice=$(find "Vendor/$name.xcframework" -maxdepth 1 -name 'ios-arm64*' ! -name '*simulator*' -print -quit)
+            test -n "$slice" || { echo "::error::$name.xcframework has no iOS device slice"; ls -R Vendor | head -50; exit 1; }
+          done
+          test -s Vendor/MoltenVK-LICENSE.txt
+
+      - name: Stage and verify RIFE weights
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/nihui/rife-ncnn-vulkan tmp/rife
+          src="tmp/rife/models/$RIFE_MODEL"
+          mkdir -p "models/$RIFE_MODEL"
+          cp "$src/flownet.param" "$src/flownet.bin" "models/$RIFE_MODEL/"
+          param="models/$RIFE_MODEL/flownet.param"
+          test "$(stat -f %z "models/$RIFE_MODEL/flownet.bin")" -gt 1000000
+          # Names FlowEngine.mm depends on
+          for key in rife.Warp in0 in1 in2 out0; do
+            grep -qw "$key" "$param" || { echo "::error::$param is missing $key"; exit 1; }
+          done
+          echo "Weights from commit $(git -C tmp/rife rev-parse HEAD)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.RIFE_MODEL }}-model
+          path: models/${{ env.RIFE_MODEL }}
+          if-no-files-found: error
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project MinFx.xcodeproj \
+            -scheme MinFx \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            build 2>&1 | tee xcodebuild.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/MinFx.app Payload/
+          zip -qry MinFx.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MinFx-unsigned-ipa
+          path: MinFx.ipa
+          if-no-files-found: error
