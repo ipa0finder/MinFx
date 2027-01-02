@@ -2,6 +2,7 @@ import AVFoundation
 import Metal
 import CoreImage
 import VideoToolbox
+import Vision
 
 private struct ClipReader {
     let reader: AVAssetReader
@@ -97,7 +98,9 @@ struct DepthClip {
             try autoreleasepool {
                 guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
                 let out = try makeFrameBuffer(w, h)
-                try relighter.render(frame: frame, depth: map(n), settings: settings, view: view, out: out)
+                var current = settings
+                current.lights = settings.lights(at: CMSampleBufferGetPresentationTimeStamp(sample).seconds)
+                try relighter.render(frame: frame, depth: map(n), settings: current, view: view, out: out)
                 guard adaptor.append(out, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(sample)) else {
                     throw writer.error ?? PipelineError("Append failed.")
                 }
@@ -113,7 +116,7 @@ struct DepthClip {
 }
 
 private struct GPULight { var position, color, shape: SIMD4<Float> }
-private struct GPUUniforms { var ambient, fog, fogShape, gray, info: SIMD4<Float> }
+private struct GPUUniforms { var ambient, fog, fogShape, gray, info, mask: SIMD4<Float> }
 
 private func float4(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> SIMD4<Float> {
     SIMD4<Float>(Float(a), Float(b), Float(c), Float(d))
@@ -125,6 +128,8 @@ final class Relighter {
     private let upsample, soften, relight: MTLComputePipelineState
     private var cache: CVMetalTextureCache?
     private let context = CIContext()
+    private var maskedImage: CGImage?
+    private var cachedMask: MTLTexture?
 
     init() throws {
         let failure = PipelineError("Metal setup failed.")
@@ -160,8 +165,55 @@ final class Relighter {
         return result
     }
 
+    private func byteTexture(_ w: Int, _ h: Int, _ bytes: [UInt8]) throws -> MTLTexture {
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: w, height: h, mipmapped: false)
+        guard let t = device.makeTexture(descriptor: d) else { throw PipelineError("Out of GPU memory.") }
+        t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: w)
+        return t
+    }
+
+    /// Apple's on-device foreground mask (iOS 17+). Empty when no subject is found.
+    private func subjectMask(_ frame: CVPixelBuffer) throws -> MTLTexture {
+        if #available(iOS 17.0, *) {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cvPixelBuffer: frame, options: [:])
+            try handler.perform([request])
+            if let found = request.results?.first {
+                let mask = try found.generateScaledMaskForImage(forInstances: found.allInstances, from: handler)
+                CVPixelBufferLockBaseAddress(mask, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+                let w = CVPixelBufferGetWidth(mask), h = CVPixelBufferGetHeight(mask)
+                let row = CVPixelBufferGetBytesPerRow(mask)
+                if let base = CVPixelBufferGetBaseAddress(mask) {
+                    var bytes = [UInt8](repeating: 0, count: w * h)
+                    for y in 0..<h {
+                        let line = base + y * row
+                        for x in 0..<w {
+                            let value = line.load(fromByteOffset: x * 4, as: Float.self)
+                            bytes[y * w + x] = UInt8(min(max(value, 0), 1) * 255)
+                        }
+                    }
+                    return try byteTexture(w, h, bytes)
+                }
+            }
+        }
+        return try byteTexture(1, 1, [0])
+    }
+
     func render(frame: CVPixelBuffer, depth: DepthMap, settings s: DepthSettings, view: Int,
-                out: CVPixelBuffer) throws {
+                out: CVPixelBuffer, maskKey: CGImage? = nil) throws {
+        var maskMode = s.mask.mode
+        if maskMode == 1, #unavailable(iOS 17.0) { maskMode = 2 }
+        let subject: MTLTexture
+        if maskMode != 1 {
+            subject = try byteTexture(1, 1, [0])
+        } else if let key = maskKey, key === maskedImage, let cached = cachedMask {
+            subject = cached
+        } else {
+            subject = try subjectMask(frame)
+            maskedImage = maskKey
+            cachedMask = subject
+        }
         let low = try texture(depth.width, depth.height)
         depth.values.withUnsafeBytes { bytes in
             low.replace(region: MTLRegionMake2D(0, 0, depth.width, depth.height), mipmapLevel: 0,
@@ -176,7 +228,9 @@ final class Relighter {
             fog: float4(s.fogColor.r, s.fogColor.g, s.fogColor.b, s.fogDensity),
             fogShape: float4(s.fogStart, s.fogFalloff, s.scatter, s.normalStrength),
             gray: float4(s.nearClip, s.farClip, s.gamma, s.invert ? 1 : 0),
-            info: float4(Double(view), Double(min(s.lights.count, 4)), Double(w) / Double(h), 0))
+            info: float4(Double(view), Double(min(s.lights.count, 4)), Double(w) / Double(h), 0),
+            mask: float4(Double(maskMode), s.mask.background ? 1 : 0, s.mask.threshold,
+                         max(s.mask.softness, 0.005)))
         var lights: [GPULight] = s.lights.prefix(4).map { l in
             GPULight(position: float4(l.x, l.y, l.z, l.directional ? 1 : 0),
                      color: float4(l.color.r, l.color.g, l.color.b, l.intensity),
@@ -199,6 +253,7 @@ final class Relighter {
         encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
         encoder.setComputePipelineState(relight)
         encoder.setTexture(soft, index: 3)
+        encoder.setTexture(subject, index: 4)
         encoder.setTexture(full, index: 1)
         encoder.setTexture(CVMetalTextureGetTexture(target), index: 2)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPUUniforms>.stride, index: 0)
@@ -216,7 +271,7 @@ final class Relighter {
         let source = try makeFrameBuffer(image.width, image.height)
         context.render(CIImage(cgImage: image), to: source)
         let out = try makeFrameBuffer(image.width, image.height)
-        try render(frame: source, depth: depth, settings: settings, view: view, out: out)
+        try render(frame: source, depth: depth, settings: settings, view: view, out: out, maskKey: image)
         var result: CGImage?
         VTCreateCGImageFromCVPixelBuffer(out, options: nil, imageOut: &result)
         guard let result else { throw PipelineError("Preview failed.") }
