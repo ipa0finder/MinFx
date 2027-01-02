@@ -116,7 +116,12 @@ struct TimeRemapView: View {
         var values = samples.map { curve.value(at: $0) }
         if speedMode {
             // percent of real time, scaled to fit
-            let speeds = (0..<200).map { (values[$0 + 1] - values[$0]) * 200 / curve.lengthScale }
+            let factor: Double = 200.0 / curve.lengthScale
+            var speeds: [Double] = []
+            for i in 0..<200 {
+                let change: Double = values[i + 1] - values[i]
+                speeds.append(change * factor)
+            }
             let top = max(2, speeds.max() ?? 2)
             values = (speeds + [speeds[199]]).map { $0 / top }
             context.draw(Text(String(format: "%.0f%%", top * 100)).font(.caption2).foregroundColor(.gray),
