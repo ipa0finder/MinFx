@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           set_dir=Sources/Assets.xcassets/AppIcon.appiconset
           mkdir -p "$set_dir"
-          cp AppIcon.png "$set_dir/AppIcon.png"
+          sips -s format png -z 1024 1024 IMG_6055.png --out "$set_dir/AppIcon.png"
           echo '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$set_dir/Contents.json"
 
       - name: Generate Xcode project
