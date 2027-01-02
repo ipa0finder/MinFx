@@ -1,38 +1,67 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 @main
 struct MinFxApp: App {
-    var body: some Scene { WindowGroup { ContentView() } }
+    var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
+}
+
+private func copyToTemp(_ url: URL) throws -> URL {
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("input-" + url.lastPathComponent)
+    try? FileManager.default.removeItem(at: copy)
+    try FileManager.default.copyItem(at: url, to: copy)
+    return copy
+}
+
+struct PickedVideo: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { SentTransferredFile($0.url) } importing: {
+            PickedVideo(url: try copyToTemp($0.file))
+        }
+    }
 }
 
 struct ContentView: View {
-    @StateObject private var models = ModelManager()
-    @State private var tier = ModelTier.small
-    @State private var slowest = 0.25
+    @State private var model = RifeModel.v46
     @State private var config = FlowConfig()
+    @State private var curve = RemapCurve()
     @State private var video: URL?
     @State private var result: URL?
-    @State private var progress: Double?
+    @State private var photo: PhotosPickerItem?
+    @State private var showFiles = false
+    @State private var loading = false
+    @State private var rendering = false
+    @State private var step = 0
+    @State private var progress = 0.0
+    @State private var job: Task<Void, Never>?
     @State private var message: String?
-    @State private var importingModel = false
-    @State private var showImporter = false
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Model") {
-                    Picker("Tier", selection: $tier) {
-                        ForEach(ModelTier.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented)
-                    Button(models.installed.contains(tier) ? "Replace model" : "Import model folder") { pick(model: true) }
-                }
                 Section("Clip") {
-                    Button(video?.lastPathComponent ?? "Choose video") { pick(model: false) }
-                    Text("Ramp 1× → \(slowest, specifier: "%.2f")× → 1×")
-                    Slider(value: $slowest, in: 0.1...1)
+                    PhotosPicker(selection: $photo, matching: .videos) { Label("From Photos", systemImage: "photo") }
+                    Button { showFiles = true } label: { Label("From Files", systemImage: "folder") }
+                    if loading { ProgressView("Importing…") }
+                    if let video { Text(video.lastPathComponent).font(.caption) }
                 }
-                Section("Flow") {
+                Section {
+                    NavigationLink { TimeRemapView(curve: $curve, video: video) } label: {
+                        HStack {
+                            CurveShape(ease: curve.keys[0].ease).stroke(.yellow, lineWidth: 2)
+                                .frame(width: 44, height: 44)
+                            Text("Time Remap")
+                        }
+                    }
+                }
+                Section("RIFE") {
+                    Picker("Model", selection: $model) {
+                        ForEach(RifeModel.allCases) { Text("\($0.title) (\($0.tier))").tag($0) }
+                    }
                     Picker("Multiplier", selection: $config.multiplier) {
                         ForEach([2, 4, 8], id: \.self) { Text("\($0)×").tag($0) }
                     }
@@ -55,67 +84,62 @@ struct ContentView: View {
                     }
                 }
                 Section {
-                    if let progress { ProgressView(value: progress) }
-                    Button("Render", action: render).disabled(video == nil || progress != nil)
-                    if let result { ShareLink("Share result", item: result) }
+                    Button("Render", action: render).disabled(video == nil || loading)
+                    if let result { ShareLink("Save / share result", item: result) }
                 }
                 NavigationLink("Credits", destination: CreditsView())
             }
             .navigationTitle("MinFx")
-            .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: importingModel ? [.folder] : [.movie]) { outcome in
-                do {
-                    let url = try outcome.get()
-                    if importingModel { try models.importModel(from: url, tier: tier) }
-                    else { video = try copyToTemp(url); result = nil }
-                } catch { message = error.localizedDescription }
+            .fileImporter(isPresented: $showFiles,
+                          allowedContentTypes: [.movie, .video, .mpeg4Movie, .quickTimeMovie]) { outcome in
+                do { video = try copyToTemp(outcome.get()); result = nil }
+                catch { message = error.localizedDescription }
             }
-            .alert("MinFx", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+            .onChange(of: photo) { item in
+                guard let item else { return }
+                loading = true
+                Task {
+                    do {
+                        if let picked = try await item.loadTransferable(type: PickedVideo.self) {
+                            video = picked.url; result = nil
+                        }
+                    } catch { message = error.localizedDescription }
+                    loading = false
+                }
+            }
+            .fullScreenCover(isPresented: $rendering) {
+                RenderView(step: step, progress: progress) { job?.cancel() }
+            }
+            .alert("MinFx", isPresented: Binding(get: { message != nil && !rendering },
+                                                 set: { if !$0 { message = nil } })) {
                 Button("OK") {}
             } message: { Text(message ?? "") }
         }
     }
 
-    private func pick(model: Bool) {
-        guard progress == nil else { return }
-        importingModel = model
-        showImporter = true
-    }
-
-    private func copyToTemp(_ url: URL) throws -> URL {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("input-" + url.lastPathComponent)
-        try? FileManager.default.removeItem(at: copy)
-        try FileManager.default.copyItem(at: url, to: copy)
-        return copy
-    }
-
     private func render() {
         guard let video else { return }
         do {
-            let dir = try models.directory(for: tier)
-            let curve = SpeedCurve(keys: [
-                SpeedKey(time: 0, speed: 1), SpeedKey(time: 0.5, speed: slowest), SpeedKey(time: 1, speed: 1)
-            ])
-            let config = config
+            let dir = try model.directory()
             let output = FileManager.default.temporaryDirectory.appendingPathComponent("MinFx.mp4")
-            progress = 0; result = nil
+            let config = config, curve = curve
+            step = 0; progress = 0; result = nil; rendering = true
             UIApplication.shared.isIdleTimerDisabled = true   // GPU work must stay in the foreground
-            Task.detached(priority: .userInitiated) {
+            job = Task.detached(priority: .userInitiated) {
                 do {
                     try await VideoPipeline.render(input: video, output: output, modelDir: dir,
-                                                   config: config, curve: curve) { p in
-                        Task { @MainActor in if progress != nil { progress = p } }
+                                                   config: config, curve: curve) { s, p in
+                        Task { @MainActor in step = s; progress = p }
                     }
                     await finish(output, nil)
-                } catch { await finish(nil, error.localizedDescription) }
+                } catch is CancellationError { await finish(nil, nil) }
+                catch { await finish(nil, error.localizedDescription) }
             }
         } catch { message = error.localizedDescription }
     }
 
     @MainActor private func finish(_ url: URL?, _ error: String?) {
-        result = url; message = error; progress = nil
+        result = url; message = error; rendering = false
         UIApplication.shared.isIdleTimerDisabled = false
     }
 }
