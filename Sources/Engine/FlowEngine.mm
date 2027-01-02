@@ -23,24 +23,30 @@ public:
         ncnn::Mat& dst = out[0];
         dst.create(w, h, img.c, (size_t)4u, 1, opt.blob_allocator);
         if (dst.empty()) return -100;
-        const ncnn::Mat fx = flow.channel(0), fy = flow.channel(1);
-        for (int c = 0; c < img.c; c++) {
-            const ncnn::Mat src = img.channel(c);
-            float* d = dst.channel(c);
-            for (int y = 0; y < h; y++) {
-                for (int x = 0; x < w; x++) {
-                    float sx = std::min(std::max(x + fx.row(y)[x], 0.f), w - 1.f);
-                    float sy = std::min(std::max(y + fy.row(y)[x], 0.f), h - 1.f);
-                    int x0 = (int)sx, y0 = (int)sy;
-                    int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
-                    float ax = sx - x0, ay = sy - y0;
-                    const float* r0 = src.row(y0);
-                    const float* r1 = src.row(y1);
-                    *d++ = (r0[x0] * (1 - ax) + r0[x1] * ax) * (1 - ay)
-                         + (r1[x0] * (1 - ax) + r1[x1] * ax) * ay;
+        const float* fx = flow.channel(0);
+        const float* fy = flow.channel(1);
+        const float* source = (const float*)img.data;
+        float* target = (float*)dst.data;
+        const size_t inStep = img.cstep, outStep = dst.cstep;
+        const int channels = img.c;
+        // Rows run in parallel; sample positions are computed once and shared by all channels.
+        dispatch_apply(h, DISPATCH_APPLY_AUTO, ^(size_t row) {
+            const int y = (int)row;
+            for (int x = 0; x < w; x++) {
+                const int i = y * w + x;
+                float sx = std::min(std::max(x + fx[i], 0.f), w - 1.f);
+                float sy = std::min(std::max(y + fy[i], 0.f), h - 1.f);
+                int x0 = (int)sx, y0 = (int)sy;
+                int x1 = std::min(x0 + 1, w - 1), y1 = std::min(y0 + 1, h - 1);
+                float ax = sx - x0, ay = sy - y0;
+                int a = y0 * w + x0, b = y0 * w + x1, c = y1 * w + x0, d = y1 * w + x1;
+                for (int k = 0; k < channels; k++) {
+                    const float* p = source + k * inStep;
+                    target[k * outStep + i] = (p[a] * (1 - ax) + p[b] * ax) * (1 - ay)
+                                            + (p[c] * (1 - ax) + p[d] * ax) * ay;
                 }
             }
-        }
+        });
         return 0;
     }
 };
@@ -48,30 +54,6 @@ DEFINE_LAYER_CREATOR(RifeWarp)
 
 static NSError *FlowError(NSString *msg) {
     return [NSError errorWithDomain:@"MinFx.Flow" code:1 userInfo:@{NSLocalizedDescriptionKey: msg}];
-}
-
-@implementation FlowEngine { std::unique_ptr<ncnn::Net> _net; }
-
-- (nullable instancetype)initWithModelDirectory:(NSURL *)dir error:(NSError **)error {
-    if (!(self = [super init])) return nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *mvk = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"MoltenVK.framework/MoltenVK"];
-        ncnn::create_gpu_instance(mvk.fileSystemRepresentation);
-    });
-    if (ncnn::get_gpu_count() == 0) { if (error) *error = FlowError(@"No Vulkan GPU (MoltenVK failed to load)."); return nil; }
-    _net = std::make_unique<ncnn::Net>();
-    _net->opt.use_vulkan_compute = true;
-    _net->opt.use_fp16_packed = true;
-    _net->opt.use_fp16_storage = true;
-    _net->opt.use_fp16_arithmetic = false;
-    _net->register_custom_layer("rife.Warp", RifeWarp_layer_creator);
-    if (_net->load_param([dir URLByAppendingPathComponent:@"flownet.param"].fileSystemRepresentation) != 0 ||
-        _net->load_model([dir URLByAppendingPathComponent:@"flownet.bin"].fileSystemRepresentation) != 0) {
-        if (error) *error = FlowError(@"Model failed to load. Use a RIFE v4 ncnn model.");
-        return nil;
-    }
-    return self;
 }
 
 static ncnn::Mat LoadFrame(CVPixelBufferRef pb, int w, int h, int pw, int ph) {
@@ -87,6 +69,53 @@ static ncnn::Mat LoadFrame(CVPixelBufferRef pb, int w, int h, int pw, int ph) {
     return padded;
 }
 
+static void StartGPU(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *mvk = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"MoltenVK.framework/MoltenVK"];
+        ncnn::create_gpu_instance(mvk.fileSystemRepresentation);
+    });
+}
+
+@implementation FlowEngine {
+    std::unique_ptr<ncnn::Net> _net;
+    CVPixelBufferRef _keys[2];   // retained, so a pointer can't be reused while cached
+    ncnn::Mat _inputs[2];
+    int _next;
+}
+
+- (ncnn::Mat)input:(CVPixelBufferRef)pb width:(int)w height:(int)h paddedWidth:(int)pw paddedHeight:(int)ph {
+    for (int i = 0; i < 2; i++)
+        if (_keys[i] == pb && _inputs[i].w == pw && _inputs[i].h == ph) { _next = 1 - i; return _inputs[i]; }
+    int slot = _next;
+    _next = 1 - slot;
+    CVPixelBufferRetain(pb);
+    CVPixelBufferRelease(_keys[slot]);
+    _keys[slot] = pb;
+    _inputs[slot] = LoadFrame(pb, w, h, pw, ph);
+    return _inputs[slot];
+}
+
+- (void)dealloc { [self unload]; }
+
+- (nullable instancetype)initWithModelDirectory:(NSURL *)dir error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    StartGPU();
+    if (ncnn::get_gpu_count() == 0) { if (error) *error = FlowError(@"No Vulkan GPU (MoltenVK failed to load)."); return nil; }
+    _net = std::make_unique<ncnn::Net>();
+    _net->opt.use_vulkan_compute = true;
+    _net->opt.use_fp16_packed = true;
+    _net->opt.use_fp16_storage = true;
+    _net->opt.use_fp16_arithmetic = false;
+    _net->register_custom_layer("rife.Warp", RifeWarp_layer_creator);
+    if (_net->load_param([dir URLByAppendingPathComponent:@"flownet.param"].fileSystemRepresentation) != 0 ||
+        _net->load_model([dir URLByAppendingPathComponent:@"flownet.bin"].fileSystemRepresentation) != 0) {
+        if (error) *error = FlowError(@"Model failed to load. Use a RIFE v4 ncnn model.");
+        return nil;
+    }
+    return self;
+}
+
 - (nullable CVPixelBufferRef)interpolate:(CVPixelBufferRef)a with:(CVPixelBufferRef)b timestep:(float)t scale:(float)scale {
     if (!_net) return nil;
     int w = std::max(64, (int)(CVPixelBufferGetWidth(a) * scale));
@@ -97,8 +126,8 @@ static ncnn::Mat LoadFrame(CVPixelBufferRef pb, int w, int h, int pw, int ph) {
     ncnn::Mat out, cropped;
     {
         ncnn::Extractor ex = _net->create_extractor();
-        ex.input("in0", LoadFrame(a, w, h, pw, ph));
-        ex.input("in1", LoadFrame(b, w, h, pw, ph));
+        ex.input("in0", [self input:a width:w height:h paddedWidth:pw paddedHeight:ph]);
+        ex.input("in1", [self input:b width:w height:h paddedWidth:pw paddedHeight:ph]);
         ex.input("in2", time);
         if (ex.extract("out0", out) != 0) return nil;
     }
@@ -116,5 +145,48 @@ static ncnn::Mat LoadFrame(CVPixelBufferRef pb, int w, int h, int pw, int ph) {
     return result;
 }
 
-- (void)unload { _net.reset(); }
+- (void)unload {
+    for (int i = 0; i < 2; i++) {
+        CVPixelBufferRelease(_keys[i]);
+        _keys[i] = NULL;
+        _inputs[i].release();
+    }
+    _net.reset();
+}
+@end
+
+@implementation MatteEngine { std::unique_ptr<ncnn::Net> _net; }
+
+- (nullable instancetype)initWithModelDirectory:(NSURL *)dir error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    StartGPU();
+    _net = std::make_unique<ncnn::Net>();
+    _net->opt.use_vulkan_compute = ncnn::get_gpu_count() > 0;
+    if (_net->load_param([dir URLByAppendingPathComponent:@"model.param"].fileSystemRepresentation) != 0 ||
+        _net->load_model([dir URLByAppendingPathComponent:@"model.bin"].fileSystemRepresentation) != 0) {
+        if (error) *error = FlowError(@"The anime matting model is missing or did not load. Use the Apple engine.");
+        return nil;
+    }
+    return self;
+}
+
+- (nullable NSData *)matteForFrame:(CVPixelBufferRef)frame {
+    CVPixelBufferLockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    ncnn::Mat in = ncnn::Mat::from_pixels_resize((const unsigned char *)CVPixelBufferGetBaseAddress(frame),
+        ncnn::Mat::PIXEL_BGRA2RGB, (int)CVPixelBufferGetWidth(frame), (int)CVPixelBufferGetHeight(frame),
+        (int)CVPixelBufferGetBytesPerRow(frame), 1024, 1024);
+    CVPixelBufferUnlockBaseAddress(frame, kCVPixelBufferLock_ReadOnly);
+    const float mean[3] = {0.485f * 255, 0.456f * 255, 0.406f * 255};
+    const float norm[3] = {1 / 255.f, 1 / 255.f, 1 / 255.f};
+    in.substract_mean_normalize(mean, norm);
+    ncnn::Mat out;
+    ncnn::Extractor ex = _net->create_extractor();
+    ex.input("in0", in);
+    if (ex.extract("out0", out) != 0 || out.empty()) return nil;
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)out.w * out.h * sizeof(float)];
+    const ncnn::Mat channel = out.channel(0);
+    for (int y = 0; y < out.h; y++)
+        memcpy((float *)data.mutableBytes + y * out.w, channel.row(y), out.w * sizeof(float));
+    return data;
+}
 @end
