@@ -35,3 +35,8 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 - Core ML conversion by Apple — https://huggingface.co/apple/coreml-depth-anything-v2-small
 
 The full Apache 2.0 text is the license shown at the end of the in-app Credits screen.
+
+## Anime character matting (Apache-2.0)
+- IS-Net anime model, SkyTNT — https://github.com/SkyTNT/anime-segmentation
+- IS-Net architecture, Xuebin Qin et al. — https://github.com/xuebinqin/DIS
+- Converted at build time with pnnx — https://github.com/pnnx/pnnx
