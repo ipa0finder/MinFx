@@ -15,8 +15,9 @@ private struct Frame {
 /// AVAssetReader -> pre-pass -> ncnn RIFE -> Metal rgba16Float -> AVAssetWriter.
 /// Streams frame by frame. Video only (audio is dropped).
 enum VideoPipeline {
-    static func render(input: URL, output: URL, modelDir: URL, config: FlowConfig, curve: SpeedCurve,
-                       progress: @escaping (Double) -> Void) async throws {
+    static func render(input: URL, output: URL, modelDir: URL, config: FlowConfig, curve: RemapCurve,
+                       status: @escaping (_ step: Int, _ progress: Double) -> Void) async throws {
+        status(0, 0)
         let asset = AVURLAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw PipelineError("No video track.")
@@ -51,8 +52,10 @@ enum VideoPipeline {
         writer.add(sink)
 
         // One model resident at a time; released when this render ends.
+        status(1, 0)
         let engine = try FlowEngine(modelDirectory: modelDir)
         defer { engine.unload() }
+        status(2, 0)
         let compositor = try MetalCompositor(width: Int(size.width), height: Int(size.height))
 
         guard reader.startReading(), writer.startWriting() else {
@@ -139,11 +142,15 @@ enum VideoPipeline {
         guard var a = read() else { throw PipelineError("Video has no frames.") }
         workWidth = max(64, Int(Float(CVPixelBufferGetWidth(a.buffer)) * scale))
         let start = a.pts
-        var position = start   // source time in seconds
+        let total = max(2, Int((duration * curve.lengthScale * renderRate).rounded()))
+        var n = 0   // output frame index
+        status(3, 0)
         var next = nextKept(after: a)
         while let b = next {
             let cut = a.gate.isCut(to: b.gate)
-            while position < b.pts {
+            while n < total {
+                let position = start + duration * curve.value(at: Double(n) / Double(total))
+                if position >= b.pts { break }
                 try Task.checkCancellation()
                 try autoreleasepool {
                     let t = Float(max(0, (position - a.pts) / (b.pts - a.pts)))
@@ -157,16 +164,23 @@ enum VideoPipeline {
                     }
                     try emit(a: a.buffer, b: b.buffer, mid: mid, t: t)
                 }
-                position += curve.speed(at: (position - start) / duration) / renderRate
-                progress(min(1, (position - start) / duration))
+                n += 1
+                status(3, Double(n) / Double(total))
             }
+            if n >= total { break }
             midpoints.removeAll()
             a = b                  // drop the older frame before reading the next
             compositor.flush()
             next = nextKept(after: a)
         }
         if reader.status == .failed { throw reader.error ?? PipelineError("Decode failed.") }
-        try emit(a: a.buffer, b: a.buffer, mid: a.buffer, t: 0)
+        while n < total {   // hold the last frame for whatever the curve still asks for
+            try Task.checkCancellation()
+            try autoreleasepool { try emit(a: a.buffer, b: a.buffer, mid: a.buffer, t: 0) }
+            n += 1
+        }
+        reader.cancelReading()
+        status(4, 1)
         sink.markAsFinished()
         await writer.finishWriting()
         if writer.status != .completed { throw writer.error ?? PipelineError("Export failed.") }
