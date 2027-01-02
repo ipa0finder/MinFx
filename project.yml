@@ -9,6 +9,7 @@ targets:
     sources:
       - Sources
       - { path: RIFE, type: folder, buildPhase: resources }
+      - { path: DepthModel, type: folder, buildPhase: resources }
       - { path: CREDITS.md, buildPhase: resources }
       - { path: Vendor/MoltenVK-LICENSE.txt, buildPhase: resources }
     info:
