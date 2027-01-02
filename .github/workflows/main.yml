@@ -9,7 +9,6 @@ env:
   NCNN: "20261020"
   NCNN_SHA: 90a0d963d352404942b92e079b830031e688bdf0f8065f61ca3502e75e9d0392
   MVK: v1.4.0
-  RIFE_MODEL: rife-v4.6
 
 jobs:
   build:
@@ -45,26 +44,33 @@ jobs:
           done
           test -s Vendor/MoltenVK-LICENSE.txt
 
-      - name: Stage and verify RIFE weights
+      - name: Bundle RIFE models
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/nihui/rife-ncnn-vulkan tmp/rife
-          src="tmp/rife/models/$RIFE_MODEL"
-          mkdir -p "models/$RIFE_MODEL"
-          cp "$src/flownet.param" "$src/flownet.bin" "models/$RIFE_MODEL/"
-          param="models/$RIFE_MODEL/flownet.param"
-          test "$(stat -f %z "models/$RIFE_MODEL/flownet.bin")" -gt 1000000
-          # Names FlowEngine.mm depends on
-          for key in rife.Warp in0 in1 in2 out0; do
-            grep -qw "$key" "$param" || { echo "::error::$param is missing $key"; exit 1; }
+          for repo in TNTwise/rife-ncnn-vulkan styler00dollar/VapourSynth-RIFE-ncnn-Vulkan; do
+            dir="tmp/${repo%%/*}"
+            git clone --depth 1 --filter=blob:none --sparse "https://github.com/$repo" "$dir"
+            git -C "$dir" sparse-checkout set --no-cone '**/rife-v4.6*/*' '**/rife-v4.18*/*' '**/rife-v4.22*/*' '**/rife-v4.26*/*'
           done
-          echo "Weights from commit $(git -C tmp/rife rev-parse HEAD)"
+          for name in rife-v4.6 rife-v4.18 rife-v4.22 rife-v4.26; do
+            src=$(find tmp/TNTwise tmp/styler00dollar -type d \( -name "$name" -o -name "${name}_ensembleFalse" \) -print -quit)
+            test -n "$src" || { echo "::error::no folder found for $name"; find tmp -type d -name 'rife*'; exit 1; }
+            mkdir -p "RIFE/$name"
+            cp "$src/flownet.param" "$src/flownet.bin" "RIFE/$name/"
+            test "$(stat -f %z "RIFE/$name/flownet.bin")" -gt 1000000
+            for key in rife.Warp in0 in1 in2 out0; do
+              grep -qw "$key" "RIFE/$name/flownet.param" || { echo "::error::$name is missing $key"; exit 1; }
+            done
+            echo "$name from $src"
+          done
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.RIFE_MODEL }}-model
-          path: models/${{ env.RIFE_MODEL }}
-          if-no-files-found: error
+      - name: Create app icon
+        run: |
+          set -euo pipefail
+          set_dir=Sources/Assets.xcassets/AppIcon.appiconset
+          mkdir -p "$set_dir"
+          cp AppIcon.png "$set_dir/AppIcon.png"
+          echo '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$set_dir/Contents.json"
 
       - name: Generate Xcode project
         run: |
