@@ -4,7 +4,13 @@ import UniformTypeIdentifiers
 
 @main
 struct MinFxApp: App {
-    var body: some Scene { WindowGroup { ContentView().preferredColorScheme(.dark) } }
+    var body: some Scene { WindowGroup {
+            TabView {
+                ContentView().tabItem { Label("Time Remap", systemImage: "timer") }
+                DepthStudioView().tabItem { Label("Depth & Light", systemImage: "lightbulb") }
+            }.preferredColorScheme(.dark)
+        }
+    }
 }
 
 private func copyToTemp(_ url: URL) throws -> URL {
