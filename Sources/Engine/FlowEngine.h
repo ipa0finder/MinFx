@@ -8,4 +8,10 @@ NS_ASSUME_NONNULL_BEGIN
     timestep:(float)t scale:(float)scale CF_RETURNS_RETAINED NS_SWIFT_NAME(interpolate(_:_:timestep:scale:));
 - (void)unload;
 @end
+
+/// IS-Net anime character matting (ncnn).
+@interface MatteEngine : NSObject
+- (nullable instancetype)initWithModelDirectory:(NSURL *)dir error:(NSError **)error;
+- (nullable NSData *)matteForFrame:(CVPixelBufferRef)frame NS_SWIFT_NAME(matte(for:));
+@end
 NS_ASSUME_NONNULL_END
