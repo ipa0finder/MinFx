@@ -29,13 +29,9 @@ enum VideoPipeline {
         let renderRate = sourceFPS * Double(max(1, config.multiplier))   // frames per source second at 1x
         let playbackFPS = config.slowmoTargetFPS ?? renderRate
 
-        let reader = try AVAssetReader(asset: asset)
         let pixels: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferMetalCompatibilityKey as String: true]
-        let source = AVAssetReaderTrackOutput(track: track, outputSettings: pixels)
-        source.alwaysCopiesSampleData = false
-        reader.add(source)
 
         try? FileManager.default.removeItem(at: output)
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
@@ -58,38 +54,15 @@ enum VideoPipeline {
         status(2, 0)
         let compositor = try MetalCompositor(width: Int(size.width), height: Int(size.height))
 
-        guard reader.startReading(), writer.startWriting() else {
-            throw reader.error ?? writer.error ?? PipelineError("Could not start.")
+        guard writer.startWriting() else {
+            throw writer.error ?? PipelineError("Could not start.")
         }
         writer.startSession(atSourceTime: .zero)
 
-        // MARK: Pre-pass
-        var readCount = 0
-        func read() -> Frame? {
-            autoreleasepool {
-                guard let sample = source.copyNextSampleBuffer(),
-                      let buffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
-                readCount += 1
-                return Frame(buffer: buffer, pts: CMSampleBufferGetPresentationTimeStamp(sample).seconds,
-                             gate: FrameGate(buffer))
-            }
-        }
-        // Skipped frames keep their timestamps' gap, so RIFE interpolates across it.
-        // The last skipped frame is returned at end of file so the clip is not cut short.
-        func nextKept(after a: Frame) -> Frame? {
-            var held: Frame?
-            var dead = 0
-            while let f = read() {
-                if (readCount - 1) % max(1, config.decimation) != 0 { held = f; continue }
-                if config.removeDeadFrames, dead < config.maxDeadRun, a.gate.isDuplicate(of: f.gate) {
-                    dead += 1
-                    held = f
-                    continue
-                }
-                return f
-            }
-            return held
-        }
+        // Ring buffer of decoded frames: about 200 MB, so backward spans don't re-decode every frame.
+        let frameBytes = max(1, Int(size.width) * Int(size.height) * 4)
+        let frames = FrameSource(asset: asset, track: track, pixels: pixels, config: config,
+                                 fps: sourceFPS, capacity: min(48, max(8, 200_000_000 / frameBytes)))
 
         // MARK: Flow
         // The flow pass is capped at a 1920 px long side to limit memory on 4K sources.
@@ -139,51 +112,124 @@ enum VideoPipeline {
         }
 
         // MARK: Loop
-        guard var a = read() else { throw PipelineError("Video has no frames.") }
-        workWidth = max(64, Int(Float(CVPixelBufferGetWidth(a.buffer)) * scale))
-        let start = a.pts
+        let first = try frames.pair(at: 0).0
+        workWidth = max(64, Int(Float(CVPixelBufferGetWidth(first.buffer)) * scale))
+        let start = first.pts
         let total = max(2, Int((duration * curve.lengthScale * renderRate).rounded()))
-        var n = 0   // output frame index
+        var pairStart = -1.0
         status(3, 0)
-        var next = nextKept(after: a)
-        while let b = next {
-            let cut = a.gate.isCut(to: b.gate)
-            while n < total {
-                let position = start + duration * curve.value(at: Double(n) / Double(total))
-                if position >= b.pts { break }
-                try Task.checkCancellation()
-                try autoreleasepool {
-                    let t = Float(max(0, (position - a.pts) / (b.pts - a.pts)))
-                    var mid = a.buffer
-                    if cut {
-                        if t >= 0.5 { mid = b.buffer }   // never blend across a cut
-                    } else if t > 0.999 {
-                        mid = b.buffer
-                    } else if t > 0.001 {
-                        mid = try interpolate(a.buffer, b.buffer, t)
-                    }
-                    try emit(a: a.buffer, b: b.buffer, mid: mid, t: t)
-                }
-                n += 1
-                status(3, Double(n) / Double(total))
-            }
-            if n >= total { break }
-            midpoints.removeAll()
-            a = b                  // drop the older frame before reading the next
-            compositor.flush()
-            next = nextKept(after: a)
-        }
-        if reader.status == .failed { throw reader.error ?? PipelineError("Decode failed.") }
-        while n < total {   // hold the last frame for whatever the curve still asks for
+        for n in 0..<total {
             try Task.checkCancellation()
-            try autoreleasepool { try emit(a: a.buffer, b: a.buffer, mid: a.buffer, t: 0) }
-            n += 1
+            try autoreleasepool {
+                let u = Double(n) / Double(total)
+                let position = start + duration * curve.value(at: u)
+                let (a, b) = try frames.pair(at: position)
+                if a.pts != pairStart {
+                    midpoints.removeAll()
+                    compositor.flush()
+                    pairStart = a.pts
+                }
+                let gap = b.pts - a.pts
+                let t = gap > 0 ? Float(min(max((position - a.pts) / gap, 0), 1)) : 0
+                var mid = a.buffer
+                if !curve.keys[curve.segment(at: u)].flow || a.gate.isCut(to: b.gate) {
+                    if t >= 0.5 { mid = b.buffer }   // stepped, or never blend across a cut
+                } else if t > 0.999 {
+                    mid = b.buffer
+                } else if t > 0.001 {
+                    mid = try interpolate(a.buffer, b.buffer, t)
+                }
+                try emit(a: a.buffer, b: b.buffer, mid: mid, t: t)
+            }
+            status(3, Double(n + 1) / Double(total))
         }
-        reader.cancelReading()
         status(4, 1)
         sink.markAsFinished()
         await writer.finishWriting()
         if writer.status != .completed { throw writer.error ?? PipelineError("Export failed.") }
+    }
+}
+
+/// Decoded frames around any source time. Going backwards re-opens the reader one window earlier;
+/// AVAssetReader decodes from the previous sync frame itself.
+private final class FrameSource {
+    private let asset: AVAsset
+    private let track: AVAssetTrack
+    private let pixels: [String: Any]
+    private let config: FlowConfig
+    private let fps: Double
+    private let capacity: Int
+    private var reader: AVAssetReader?
+    private var output: AVAssetReaderTrackOutput?
+    private var ring: [Frame] = []
+    private var openedAt = 0.0
+    private var skipFirst = false
+    private var ended = false
+    private var dead = 0
+
+    init(asset: AVAsset, track: AVAssetTrack, pixels: [String: Any], config: FlowConfig,
+         fps: Double, capacity: Int) {
+        self.asset = asset
+        self.track = track
+        self.pixels = pixels
+        self.config = config
+        self.fps = fps
+        self.capacity = capacity
+    }
+
+    func pair(at s: Double) throws -> (Frame, Frame) {
+        let window = Double(capacity - 4) * Double(max(1, config.decimation)) / fps
+        let behind = openedAt > 0 && s < (ring.first?.pts ?? 0) - 0.0001
+        let farAhead = !ended && s > (ring.last?.pts ?? 0) + window
+        if reader == nil || behind || farAhead { try open(at: s - window) }
+        while (ring.last?.pts ?? -Double.infinity) <= s, let frame = try next() {
+            ring.append(frame)
+            if ring.count > capacity { ring.removeFirst() }
+        }
+        guard !ring.isEmpty else { throw PipelineError("Could not decode a frame.") }
+        let i = ring.lastIndex { $0.pts <= s } ?? 0
+        return (ring[i], ring[min(i + 1, ring.count - 1)])
+    }
+
+    private func open(at time: Double) throws {
+        reader?.cancelReading()
+        ring = []
+        let newReader = try AVAssetReader(asset: asset)
+        let newOutput = AVAssetReaderTrackOutput(track: track, outputSettings: pixels)
+        newOutput.alwaysCopiesSampleData = true
+        newReader.add(newOutput)
+        let from = max(0, time - 1 / fps)
+        if from > 0 {
+            newReader.timeRange = CMTimeRange(start: CMTime(seconds: from, preferredTimescale: 60_000),
+                                              duration: .positiveInfinity)
+        }
+        guard newReader.startReading() else { throw newReader.error ?? PipelineError("Decode failed.") }
+        reader = newReader
+        output = newOutput
+        openedAt = from
+        skipFirst = from > 0   // its timestamp is clipped to the range start
+        ended = false
+        dead = 0
+    }
+
+    private func next() throws -> Frame? {
+        while let sample = output?.copyNextSampleBuffer() {
+            guard let buffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+            if skipFirst { skipFirst = false; continue }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            if config.decimation > 1, Int((pts * fps).rounded()) % config.decimation != 0 { continue }
+            let gate = FrameGate(buffer)
+            if config.removeDeadFrames, dead < config.maxDeadRun,
+               let last = ring.last, last.gate.isDuplicate(of: gate) {
+                dead += 1
+                continue
+            }
+            dead = 0
+            return Frame(buffer: buffer, pts: pts, gate: gate)
+        }
+        if reader?.status == .failed { throw reader?.error ?? PipelineError("Decode failed.") }
+        ended = true
+        return nil
     }
 }
 
