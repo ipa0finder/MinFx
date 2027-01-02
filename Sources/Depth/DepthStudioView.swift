@@ -22,7 +22,7 @@ struct DepthStudioView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 6) {
-                previewArea.frame(height: 260)
+                previewArea.frame(height: 230)
                 if clip != nil { viewControls }
                 controls
             }
@@ -32,6 +32,9 @@ struct DepthStudioView: View {
             .onChange(of: settings) { value in value.save(); redraw() }
             .onChange(of: view) { _ in redraw() }
             .task(id: seconds) { await loadFrame() }
+            .onChange(of: seconds) { t in
+                if !settings.keys.isEmpty { settings.lights = settings.lights(at: t) }
+            }
             .alert("MinFx", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
                 Button("OK") {}
             } message: { Text(message ?? "") }
@@ -42,9 +45,10 @@ struct DepthStudioView: View {
         VStack(spacing: 6) {
                     Picker("View", selection: $view) {
                         Text("Lit").tag(0); Text("Depth").tag(1); Text("Heat").tag(2)
-                        Text("Normals").tag(3); Text("A/B").tag(4); Text("3D").tag(5)
+                        Text("Normals").tag(3); Text("A/B").tag(4); Text("3D").tag(5); Text("Mask").tag(6)
                     }.pickerStyle(.segmented)
                     Slider(value: $seconds, in: 0...max(duration, 0.1))
+                    keyBar
                     if view == 0 || view == 4 || view == 5 { colorBar }
         }
     }
@@ -80,10 +84,59 @@ struct DepthStudioView: View {
         }.padding(.horizontal, 10)
     }
 
+    private var keyBar: some View {
+        HStack(spacing: 12) {
+            Button { jump(settings.keys.last { $0.time < seconds - 0.02 }?.time) } label: {
+                Image(systemName: "backward.end.fill")
+            }
+            Button { settings.setKey(at: seconds) } label: { Image(systemName: "plus.diamond.fill") }
+            Button { settings.keys = settings.keys.filter { abs($0.time - seconds) > 0.02 } } label: {
+                Image(systemName: "minus.diamond")
+            }
+            GeometryReader { geo in
+                ZStack {
+                    Rectangle().fill(Color.gray.opacity(0.4)).frame(height: 1)
+                    ForEach(settings.keys.map { $0.time }, id: \.self) { time in
+                        Image(systemName: "diamond.fill").font(.caption)
+                            .foregroundColor(abs(time - seconds) <= 0.02 ? .yellow : .white)
+                            .position(x: CGFloat(time / max(duration, 0.1)) * geo.size.width,
+                                      y: geo.size.height / 2)
+                            .onTapGesture { jump(time) }
+                    }
+                }
+            }.frame(height: 26)
+            Button { jump(settings.keys.first { $0.time > seconds + 0.02 }?.time) } label: {
+                Image(systemName: "forward.end.fill")
+            }
+        }.padding(.horizontal, 10)
+    }
+
+    private func jump(_ time: Double?) {
+        if let time { seconds = time }
+    }
+
+    private var maskSection: some View {
+        Section("Character mask") {
+            Picker("Mask", selection: $settings.mask.mode) {
+                Text("Off").tag(0); Text("Auto").tag(1); Text("By depth").tag(2)
+            }.pickerStyle(.segmented)
+            if settings.mask.mode != 0 {
+                Picker("Applies to", selection: $settings.mask.background) {
+                    Text("Character").tag(false); Text("Background").tag(true)
+                }.pickerStyle(.segmented)
+            }
+            if settings.mask.mode == 2 {
+                slider("Threshold", $settings.mask.threshold, 0...1)
+                slider("Softness", $settings.mask.softness, 0...0.3)
+            }
+        }
+    }
+
     private var controls: some View {
                 Form {
                     sourceSection
                     if clip != nil {
+                        maskSection
                         presetSection
                         lightSection
                         roomSection
@@ -125,6 +178,7 @@ struct DepthStudioView: View {
                             selected = i
                             settings.lights[i].x = min(max(Double(gesture.location.x / size.width), 0), 1)
                             settings.lights[i].y = min(max(Double(gesture.location.y / size.height), 0), 1)
+                            settings.record(at: seconds)
                         })
             }
         }
@@ -167,12 +221,12 @@ struct DepthStudioView: View {
         Section("Lights") {
             HStack {
                 Button("Add") {
-                    settings.lights.append(StudioLight())
+                    settings.addLight()
                     selected = settings.lights.count - 1
                 }.disabled(settings.lights.count >= 4)
                 Spacer()
                 Button("Remove", role: .destructive) {
-                    settings.lights.remove(at: selected)
+                    settings.removeLight(selected)
                     selected = 0
                 }.disabled(!settings.lights.indices.contains(selected))
             }.buttonStyle(.bordered)
@@ -226,7 +280,12 @@ struct DepthStudioView: View {
         let fallback = StudioLight()
         return Binding(
             get: { settings.lights.indices.contains(i) ? settings.lights[i][keyPath: path] : fallback[keyPath: path] },
-            set: { if settings.lights.indices.contains(i) { settings.lights[i][keyPath: path] = $0 } })
+            set: {
+                if settings.lights.indices.contains(i) {
+                    settings.lights[i][keyPath: path] = $0
+                    settings.record(at: seconds)
+                }
+            })
     }
 
     private func slider(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
@@ -243,6 +302,7 @@ struct DepthStudioView: View {
             video = picked.url
             clip = nil; frame = nil; shown = nil; result = nil
             seconds = 0
+            settings.keys = []
             duration = try await AVURLAsset(url: picked.url).load(.duration).seconds
             await loadFrame()
         } catch { message = error.localizedDescription }
