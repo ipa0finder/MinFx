@@ -2,9 +2,8 @@ import AVFoundation
 import Metal
 import CoreImage
 import VideoToolbox
-import Vision
 
-private struct ClipReader {
+struct ClipReader {
     let reader: AVAssetReader
     let output: AVAssetReaderVideoCompositionOutput
     let size: CGSize
@@ -35,7 +34,47 @@ func makeFrameBuffer(_ width: Int, _ height: Int) throws -> CVPixelBuffer {
     return buffer
 }
 
-/// Per-clip depth sequence on disk.
+/// Re-encodes a clip, letting `draw` produce each output frame. No audio.
+func transcode(video: URL, name: String, progress: @escaping (Double) -> Void,
+               draw: (CVPixelBuffer, Int, Double, CVPixelBuffer) throws -> Void) async throws -> URL {
+    let source = try await ClipReader(video)
+    let duration = try await AVURLAsset(url: video).load(.duration).seconds
+    let w = Int(source.size.width), h = Int(source.size.height)
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+    try? FileManager.default.removeItem(at: output)
+    let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
+    let sink = AVAssetWriterInput(mediaType: .video, outputSettings: [
+        AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: w, AVVideoHeightKey: h])
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: sink, sourcePixelBufferAttributes: nil)
+    writer.add(sink)
+    guard writer.startWriting() else { throw writer.error ?? PipelineError("Could not start.") }
+    writer.startSession(atSourceTime: .zero)
+    var n = 0
+    while let sample = source.output.copyNextSampleBuffer() {
+        try Task.checkCancellation()
+        while !sink.isReadyForMoreMediaData {
+            if writer.status == .failed { throw writer.error ?? PipelineError("Encoder failed.") }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        try autoreleasepool {
+            guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
+            let out = try makeFrameBuffer(w, h)
+            try draw(frame, n, time.seconds, out)
+            guard adaptor.append(out, withPresentationTime: time) else {
+                throw writer.error ?? PipelineError("Append failed.")
+            }
+        }
+        n += 1
+        progress(min(1, time.seconds / max(duration, 0.001)))
+    }
+    sink.markAsFinished()
+    await writer.finishWriting()
+    if writer.status != .completed { throw writer.error ?? PipelineError("Export failed.") }
+    return output
+}
+
+/// Per-clip depth (or matte) sequence on disk.
 struct DepthClip {
     let folder: URL
     var count = 0, width = 0, height = 0
@@ -75,48 +114,20 @@ struct DepthClip {
         return clip
     }
 
-    func export(video: URL, settings: DepthSettings, view: Int, progress: @escaping (Double) -> Void) async throws -> URL {
-        let source = try await ClipReader(video)
-        let w = Int(source.size.width), h = Int(source.size.height)
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent("MinFx-depth.mp4")
-        try? FileManager.default.removeItem(at: output)
-        let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
-        let sink = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: w, AVVideoHeightKey: h])
-        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: sink, sourcePixelBufferAttributes: nil)
-        writer.add(sink)
-        guard writer.startWriting() else { throw writer.error ?? PipelineError("Could not start.") }
-        writer.startSession(atSourceTime: .zero)
+    func export(video: URL, settings: DepthSettings, view: Int, matte: DepthClip?, matteSettings: MatteSettings,
+                progress: @escaping (Double) -> Void) async throws -> URL {
         let relighter = try Relighter()
-        var n = 0
-        while let sample = source.output.copyNextSampleBuffer() {
-            try Task.checkCancellation()
-            while !sink.isReadyForMoreMediaData {
-                if writer.status == .failed { throw writer.error ?? PipelineError("Encoder failed.") }
-                try await Task.sleep(nanoseconds: 5_000_000)
-            }
-            try autoreleasepool {
-                guard let frame = CMSampleBufferGetImageBuffer(sample) else { return }
-                let out = try makeFrameBuffer(w, h)
-                var current = settings
-                current.lights = settings.lights(at: CMSampleBufferGetPresentationTimeStamp(sample).seconds)
-                try relighter.render(frame: frame, depth: map(n), settings: current, view: view, out: out)
-                guard adaptor.append(out, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(sample)) else {
-                    throw writer.error ?? PipelineError("Append failed.")
-                }
-            }
-            n += 1
-            progress(Double(n) / Double(count))
+        return try await transcode(video: video, name: "MinFx-depth.mp4", progress: progress) { frame, n, time, out in
+            var current = settings
+            current.lights = settings.lights(at: time)
+            try relighter.render(frame: frame, depth: map(n), settings: current, view: view, out: out,
+                                 matte: try matte?.map(n), matteSettings: matteSettings)
         }
-        sink.markAsFinished()
-        await writer.finishWriting()
-        if writer.status != .completed { throw writer.error ?? PipelineError("Export failed.") }
-        return output
     }
 }
 
 private struct GPULight { var position, color, shape: SIMD4<Float> }
-private struct GPUUniforms { var ambient, fog, fogShape, gray, info, mask: SIMD4<Float> }
+private struct GPUUniforms { var ambient, fog, fogShape, gray, info, camera, split: SIMD4<Float> }
 
 private func float4(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> SIMD4<Float> {
     SIMD4<Float>(Float(a), Float(b), Float(c), Float(d))
@@ -128,8 +139,7 @@ final class Relighter {
     private let upsample, soften, relight: MTLComputePipelineState
     private var cache: CVMetalTextureCache?
     private let context = CIContext()
-    private var maskedImage: CGImage?
-    private var cachedMask: MTLTexture?
+    private let refiner: MatteRefiner
 
     init() throws {
         let failure = PipelineError("Metal setup failed.")
@@ -143,6 +153,7 @@ final class Relighter {
         upsample = try device.makeComputePipelineState(function: first)
         relight = try device.makeComputePipelineState(function: second)
         soften = try device.makeComputePipelineState(function: middle)
+        refiner = try MatteRefiner(device: device)
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
 
@@ -165,62 +176,15 @@ final class Relighter {
         return result
     }
 
-    private func byteTexture(_ w: Int, _ h: Int, _ bytes: [UInt8]) throws -> MTLTexture {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: w, height: h, mipmapped: false)
-        guard let t = device.makeTexture(descriptor: d) else { throw PipelineError("Out of GPU memory.") }
-        t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: bytes, bytesPerRow: w)
-        return t
-    }
-
-    /// Apple's on-device foreground mask (iOS 17+). Empty when no subject is found.
-    private func subjectMask(_ frame: CVPixelBuffer) throws -> MTLTexture {
-        if #available(iOS 17.0, *) {
-            let request = VNGenerateForegroundInstanceMaskRequest()
-            let handler = VNImageRequestHandler(cvPixelBuffer: frame, options: [:])
-            try handler.perform([request])
-            if let found = request.results?.first {
-                let mask = try found.generateScaledMaskForImage(forInstances: found.allInstances, from: handler)
-                CVPixelBufferLockBaseAddress(mask, .readOnly)
-                defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
-                let w = CVPixelBufferGetWidth(mask), h = CVPixelBufferGetHeight(mask)
-                let row = CVPixelBufferGetBytesPerRow(mask)
-                if let base = CVPixelBufferGetBaseAddress(mask) {
-                    var bytes = [UInt8](repeating: 0, count: w * h)
-                    for y in 0..<h {
-                        let line = base + y * row
-                        for x in 0..<w {
-                            let value = line.load(fromByteOffset: x * 4, as: Float.self)
-                            bytes[y * w + x] = UInt8(min(max(value, 0), 1) * 255)
-                        }
-                    }
-                    return try byteTexture(w, h, bytes)
-                }
-            }
-        }
-        return try byteTexture(1, 1, [0])
-    }
-
     func render(frame: CVPixelBuffer, depth: DepthMap, settings s: DepthSettings, view: Int,
-                out: CVPixelBuffer, maskKey: CGImage? = nil) throws {
-        var maskMode = s.mask.mode
-        if maskMode == 1, #unavailable(iOS 17.0) { maskMode = 2 }
-        let subject: MTLTexture
-        if maskMode != 1 {
-            subject = try byteTexture(1, 1, [0])
-        } else if let key = maskKey, key === maskedImage, let cached = cachedMask {
-            subject = cached
-        } else {
-            subject = try subjectMask(frame)
-            maskedImage = maskKey
-            cachedMask = subject
-        }
+                out: CVPixelBuffer, matte: DepthMap? = nil, matteSettings: MatteSettings = MatteSettings()) throws {
         let low = try texture(depth.width, depth.height)
         depth.values.withUnsafeBytes { bytes in
             low.replace(region: MTLRegionMake2D(0, 0, depth.width, depth.height), mipmapLevel: 0,
                         withBytes: bytes.baseAddress!, bytesPerRow: depth.width * 2)
         }
         let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
-        let full = try texture(w, h), soft = try texture(w, h)
+        let full = try texture(w, h), soft = try texture(depth.width, depth.height)
         let input = try wrap(frame), target = try wrap(out)
 
         var uniforms = GPUUniforms(
@@ -228,9 +192,9 @@ final class Relighter {
             fog: float4(s.fogColor.r, s.fogColor.g, s.fogColor.b, s.fogDensity),
             fogShape: float4(s.fogStart, s.fogFalloff, s.scatter, s.normalStrength),
             gray: float4(s.nearClip, s.farClip, s.gamma, s.invert ? 1 : 0),
-            info: float4(Double(view), Double(min(s.lights.count, 4)), Double(w) / Double(h), 0),
-            mask: float4(Double(maskMode), s.mask.background ? 1 : 0, s.mask.threshold,
-                         max(s.mask.softness, 0.005)))
+            info: float4(Double(view), Double(min(s.lights.count, 4)), Double(w) / Double(h), matte == nil ? 0 : 1),
+            camera: float4(tan(s.scene.fov * .pi / 360), s.scene.depthScale, s.scene.shadows, 0),
+            split: float4(s.scene.characterLight, s.scene.backgroundLight, s.scene.characterFog, 0))
         var lights: [GPULight] = s.lights.prefix(4).map { l in
             GPULight(position: float4(l.x, l.y, l.z, l.directional ? 1 : 0),
                      color: float4(l.color.r, l.color.g, l.color.b, l.intensity),
@@ -242,16 +206,21 @@ final class Relighter {
         else { throw PipelineError("Metal encoder failed.") }
         let grid = MTLSize(width: w, height: h, depth: 1)
         let group = MTLSize(width: 16, height: 8, depth: 1)
+        var subject = low   // placeholder binding when there is no matte
+        if let matte, let image = CVMetalTextureGetTexture(input) {
+            subject = try refiner.encode(encoder, image: image, matte: matte, settings: matteSettings, width: w, height: h)
+        }
         encoder.setComputePipelineState(upsample)
         encoder.setTexture(CVMetalTextureGetTexture(input), index: 0)
         encoder.setTexture(low, index: 1)
         encoder.setTexture(full, index: 2)
         encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
         encoder.setComputePipelineState(soften)
-        encoder.setTexture(full, index: 1)
+        encoder.setTexture(low, index: 1)
         encoder.setTexture(soft, index: 2)
-        encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
+        encoder.dispatchThreads(MTLSize(width: depth.width, height: depth.height, depth: 1), threadsPerThreadgroup: group)
         encoder.setComputePipelineState(relight)
+        encoder.setTexture(CVMetalTextureGetTexture(input), index: 0)
         encoder.setTexture(soft, index: 3)
         encoder.setTexture(subject, index: 4)
         encoder.setTexture(full, index: 1)
@@ -267,11 +236,13 @@ final class Relighter {
     }
 
     /// One preview frame as a displayable image.
-    func preview(_ image: CGImage, depth: DepthMap, settings: DepthSettings, view: Int) throws -> CGImage {
+    func preview(_ image: CGImage, depth: DepthMap, settings: DepthSettings, view: Int,
+                 matte: DepthMap?, matteSettings: MatteSettings) throws -> CGImage {
         let source = try makeFrameBuffer(image.width, image.height)
         context.render(CIImage(cgImage: image), to: source)
         let out = try makeFrameBuffer(image.width, image.height)
-        try render(frame: source, depth: depth, settings: settings, view: view, out: out, maskKey: image)
+        try render(frame: source, depth: depth, settings: settings, view: view, out: out,
+                   matte: matte, matteSettings: matteSettings)
         var result: CGImage?
         VTCreateCGImageFromCVPixelBuffer(out, options: nil, imageOut: &result)
         guard let result else { throw PipelineError("Preview failed.") }
