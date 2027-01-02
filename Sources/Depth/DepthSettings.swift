@@ -18,6 +18,17 @@ struct StudioLight: Codable, Equatable {
     var intensity = 1.5, radius = 0.9, specular = 0.3, rim = 0.5
 }
 
+struct MaskSettings: Codable, Equatable {
+    var mode = 0               // 0 off, 1 automatic subject, 2 by depth
+    var background = false     // affect the background instead of the character
+    var threshold = 0.55, softness = 0.05
+}
+
+struct LightKey: Codable, Equatable {
+    var time: Double
+    var lights: [StudioLight]
+}
+
 /// Saved as MinFx-project.json in the app's Documents folder.
 struct DepthSettings: Codable, Equatable {
     var ambient = RGB(1, 1, 1)
@@ -30,6 +41,63 @@ struct DepthSettings: Codable, Equatable {
     var invert = false
     var smoothing = true
     var preset = "None"
+    // Optional so project files saved by earlier builds still load.
+    var maskOptions: MaskSettings?
+    var lightKeys: [LightKey]?
+
+    var mask: MaskSettings {
+        get { maskOptions ?? MaskSettings() }
+        set { maskOptions = newValue }
+    }
+    var keys: [LightKey] {
+        get { lightKeys ?? [] }
+        set { lightKeys = newValue }
+    }
+
+    /// The light rig at a time, eased between keyframes.
+    func lights(at t: Double) -> [StudioLight] {
+        guard let first = keys.first, let last = keys.last else { return lights }
+        if t <= first.time { return first.lights }
+        if t >= last.time { return last.lights }
+        let i = keys.lastIndex { $0.time <= t } ?? 0
+        let a = keys[i], b = keys[i + 1]
+        var f: Double = (t - a.time) / (b.time - a.time)
+        f = f * f * (3 - 2 * f)
+        func mix(_ x: Double, _ y: Double) -> Double { x + (y - x) * f }
+        return zip(a.lights, b.lights).map { (p: StudioLight, q: StudioLight) -> StudioLight in
+            var l = p
+            l.x = mix(p.x, q.x); l.y = mix(p.y, q.y); l.z = mix(p.z, q.z)
+            l.intensity = mix(p.intensity, q.intensity); l.radius = mix(p.radius, q.radius)
+            l.specular = mix(p.specular, q.specular); l.rim = mix(p.rim, q.rim)
+            l.color = RGB(mix(p.color.r, q.color.r), mix(p.color.g, q.color.g), mix(p.color.b, q.color.b))
+            return l
+        }
+    }
+
+    mutating func setKey(at t: Double) {
+        var list = keys.filter { abs($0.time - t) > 0.02 }
+        list.append(LightKey(time: t, lights: lights))
+        keys = list.sorted { $0.time < $1.time }
+    }
+
+    /// Auto-key: once a clip has keyframes, every light edit is stored at the current time.
+    mutating func record(at t: Double) {
+        if !keys.isEmpty { setKey(at: t) }
+    }
+
+    mutating func addLight() {
+        lights.append(StudioLight())
+        keys = keys.map { LightKey(time: $0.time, lights: $0.lights + [StudioLight()]) }
+    }
+
+    mutating func removeLight(_ i: Int) {
+        lights.remove(at: i)
+        keys = keys.map { key in
+            var k = key
+            if k.lights.indices.contains(i) { k.lights.remove(at: i) }
+            return k
+        }
+    }
 
     private static var file: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -47,6 +115,7 @@ struct DepthSettings: Codable, Equatable {
         fogDensity = p.fog
         fogColor = p.fogColor
         lights = p.lights
+        keys = []
     }
 }
 
