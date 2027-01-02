@@ -14,6 +14,7 @@ struct DepthStudioView: View {
     @State private var relighter: Relighter?
     @State private var view = 0
     @State private var depthMap: DepthMap?
+    @ObservedObject private var mattes = MatteStore.shared
     @State private var selected = 0
     @State private var progress: Double?
     @State private var result: URL?
@@ -32,6 +33,7 @@ struct DepthStudioView: View {
             .onChange(of: settings) { value in value.save(); redraw() }
             .onChange(of: view) { _ in redraw() }
             .task(id: seconds) { await loadFrame() }
+            .onAppear { redraw() }
             .onChange(of: seconds) { t in
                 if !settings.keys.isEmpty { settings.lights = settings.lights(at: t) }
             }
@@ -115,19 +117,17 @@ struct DepthStudioView: View {
         if let time { seconds = time }
     }
 
-    private var maskSection: some View {
-        Section("Character mask") {
-            Picker("Mask", selection: $settings.mask.mode) {
-                Text("Off").tag(0); Text("Auto").tag(1); Text("By depth").tag(2)
-            }.pickerStyle(.segmented)
-            if settings.mask.mode != 0 {
-                Picker("Applies to", selection: $settings.mask.background) {
-                    Text("Character").tag(false); Text("Background").tag(true)
-                }.pickerStyle(.segmented)
-            }
-            if settings.mask.mode == 2 {
-                slider("Threshold", $settings.mask.threshold, 0...1)
-                slider("Softness", $settings.mask.softness, 0...0.3)
+    private var sceneSection: some View {
+        Section("3D camera") {
+            slider("FOV", $settings.scene.fov, 25...90)
+            slider("Depth scale", $settings.scene.depthScale, 0.25...2.5)
+            slider("Shadows", $settings.scene.shadows, 0...1)
+            if let video, mattes.matte(for: video) != nil {
+                slider("Char. light", $settings.scene.characterLight, 0...2)
+                slider("BG light", $settings.scene.backgroundLight, 0...2)
+                slider("Char. fog", $settings.scene.characterFog, 0...1)
+            } else {
+                Text("Auto-mask this clip in Character Masking to light it separately.").font(.caption)
             }
         }
     }
@@ -136,7 +136,7 @@ struct DepthStudioView: View {
                 Form {
                     sourceSection
                     if clip != nil {
-                        maskSection
+                        sceneSection
                         presetSection
                         lightSection
                         roomSection
@@ -325,7 +325,10 @@ struct DepthStudioView: View {
         do {
             let map = try clip.map(clip.index(at: seconds))
             depthMap = map
-            shown = try relighter.preview(frame, depth: map, settings: settings, view: view == 5 ? 0 : view)
+            let matte = video.flatMap { mattes.matte(for: $0) }
+            shown = try relighter.preview(frame, depth: map, settings: settings, view: view == 5 ? 0 : view,
+                                          matte: try matte?.map(matte?.index(at: seconds) ?? 0),
+                                          matteSettings: mattes.settings)
         } catch { message = error.localizedDescription }
     }
 
@@ -354,12 +357,14 @@ struct DepthStudioView: View {
     private func export() {
         guard let video, let clip else { return }
         let settings = settings, view = view == 5 ? 0 : view
+        let matte = mattes.matte(for: video), matteSettings = mattes.settings
         progress = 0; result = nil
         UIApplication.shared.isIdleTimerDisabled = true
         Task {
             do {
                 result = try await Task.detached {
-                    try await clip.export(video: video, settings: settings, view: view) { p in
+                    try await clip.export(video: video, settings: settings, view: view, matte: matte,
+                                          matteSettings: matteSettings) { p in
                         Task { @MainActor in if progress != nil { progress = p } }
                     }
                 }.value
