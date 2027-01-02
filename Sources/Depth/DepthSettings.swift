@@ -15,13 +15,13 @@ struct StudioLight: Codable, Equatable {
     var x = 0.5, y = 0.5, z = 0.7      // z: 1 = near the camera, 0 = far behind
     var directional = false
     var color = RGB(1, 1, 1)
-    var intensity = 1.5, radius = 0.9, specular = 0.3, rim = 0.5
+    var intensity = 1.5, radius = 0.9, specular = 0.15, rim = 0.5
 }
 
-struct MaskSettings: Codable, Equatable {
-    var mode = 0               // 0 off, 1 automatic subject, 2 by depth
-    var background = false     // affect the background instead of the character
-    var threshold = 0.55, softness = 0.05
+/// Virtual camera and character/background balance.
+struct Scene3D: Codable, Equatable {
+    var fov = 58.0, depthScale = 1.0, shadows = 0.4
+    var characterLight = 1.0, backgroundLight = 1.0, characterFog = 0.5
 }
 
 struct LightKey: Codable, Equatable {
@@ -42,12 +42,12 @@ struct DepthSettings: Codable, Equatable {
     var smoothing = true
     var preset = "None"
     // Optional so project files saved by earlier builds still load.
-    var maskOptions: MaskSettings?
     var lightKeys: [LightKey]?
+    var camera: Scene3D?
 
-    var mask: MaskSettings {
-        get { maskOptions ?? MaskSettings() }
-        set { maskOptions = newValue }
+    var scene: Scene3D {
+        get { camera ?? Scene3D() }
+        set { camera = newValue }
     }
     var keys: [LightKey] {
         get { lightKeys ?? [] }
