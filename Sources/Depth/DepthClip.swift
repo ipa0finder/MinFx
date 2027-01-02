@@ -122,7 +122,7 @@ private func float4(_ a: Double, _ b: Double, _ c: Double, _ d: Double) -> SIMD4
 final class Relighter {
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let upsample, relight: MTLComputePipelineState
+    private let upsample, soften, relight: MTLComputePipelineState
     private var cache: CVMetalTextureCache?
     private let context = CIContext()
 
@@ -131,11 +131,13 @@ final class Relighter {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let first = library.makeFunction(name: "depthUpsample"),
-              let second = library.makeFunction(name: "relightFrame") else { throw failure }
+              let second = library.makeFunction(name: "relightFrame"),
+              let middle = library.makeFunction(name: "depthSmooth") else { throw failure }
         self.device = device
         self.queue = queue
         upsample = try device.makeComputePipelineState(function: first)
         relight = try device.makeComputePipelineState(function: second)
+        soften = try device.makeComputePipelineState(function: middle)
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
 
@@ -166,7 +168,7 @@ final class Relighter {
                         withBytes: bytes.baseAddress!, bytesPerRow: depth.width * 2)
         }
         let w = CVPixelBufferGetWidth(out), h = CVPixelBufferGetHeight(out)
-        let full = try texture(w, h)
+        let full = try texture(w, h), soft = try texture(w, h)
         let input = try wrap(frame), target = try wrap(out)
 
         var uniforms = GPUUniforms(
@@ -191,7 +193,12 @@ final class Relighter {
         encoder.setTexture(low, index: 1)
         encoder.setTexture(full, index: 2)
         encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
+        encoder.setComputePipelineState(soften)
+        encoder.setTexture(full, index: 1)
+        encoder.setTexture(soft, index: 2)
+        encoder.dispatchThreads(grid, threadsPerThreadgroup: group)
         encoder.setComputePipelineState(relight)
+        encoder.setTexture(soft, index: 3)
         encoder.setTexture(full, index: 1)
         encoder.setTexture(CVMetalTextureGetTexture(target), index: 2)
         encoder.setBytes(&uniforms, length: MemoryLayout<GPUUniforms>.stride, index: 0)
