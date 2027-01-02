@@ -7,6 +7,7 @@ struct MinFxApp: App {
     var body: some Scene { WindowGroup {
             TabView {
                 ContentView().tabItem { Label("Time Remap", systemImage: "timer") }
+                MatteStudioView().tabItem { Label("Character Masking", systemImage: "person.crop.rectangle") }
                 DepthStudioView().tabItem { Label("Depth & Light", systemImage: "lightbulb") }
             }.preferredColorScheme(.dark)
         }
