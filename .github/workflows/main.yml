@@ -77,6 +77,27 @@ jobs:
           mkdir -p DepthModel
           xcrun coremlcompiler compile "$pkg" DepthModel
 
+      - name: Bundle anime matting model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p Matte tmp/matte
+          echo "IS-Net anime, Apache-2.0" > Matte/README.txt
+          convert() {
+            set -eo pipefail
+            curl -fL --retry 3 -o tmp/matte/isnet.onnx \
+              https://huggingface.co/jellybox/isnet-anime/resolve/e148f469671b6435c2ad8bb64dfa69507511ebb3/isnet-anime.onnx
+            url=$(gh api repos/pnnx/pnnx/releases/latest --jq '.assets[] | select(.name | test("macos")) | .browser_download_url' | head -1)
+            curl -fL --retry 3 -o tmp/matte/pnnx.zip "$url"
+            unzip -oq tmp/matte/pnnx.zip -d tmp/matte
+            bin=$(find "$PWD/tmp/matte" -type f -name pnnx | head -1)
+            chmod +x "$bin"
+            (cd tmp/matte && "$bin" isnet.onnx "inputshape=[1,3,1024,1024]")
+            cp tmp/matte/isnet.ncnn.param Matte/model.param
+            cp tmp/matte/isnet.ncnn.bin Matte/model.bin
+          }
+          convert || echo "::warning::Anime matting model was not converted; the app will offer the Apple engine only."
+
       - name: Create app icon
         run: |
           set -euo pipefail
