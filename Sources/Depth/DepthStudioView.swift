@@ -13,6 +13,7 @@ struct DepthStudioView: View {
     @State private var shown: CGImage?
     @State private var relighter: Relighter?
     @State private var view = 0
+    @State private var depthMap: DepthMap?
     @State private var selected = 0
     @State private var progress: Double?
     @State private var result: URL?
@@ -41,10 +42,42 @@ struct DepthStudioView: View {
         VStack(spacing: 6) {
                     Picker("View", selection: $view) {
                         Text("Lit").tag(0); Text("Depth").tag(1); Text("Heat").tag(2)
-                        Text("Normals").tag(3); Text("A/B").tag(4)
+                        Text("Normals").tag(3); Text("A/B").tag(4); Text("3D").tag(5)
                     }.pickerStyle(.segmented)
                     Slider(value: $seconds, in: 0...max(duration, 0.1))
+                    if view == 0 || view == 4 || view == 5 { colorBar }
         }
+    }
+
+    /// Colors for the selected light and the room, right under the preview.
+    private var colorBar: some View {
+        let swatches: [RGB] = [RGB(1, 0.08, 0.1), RGB(1, 0.6, 0.15), RGB(0.2, 1, 0.4), RGB(0.1, 0.8, 1),
+                               RGB(0.1, 0.25, 1), RGB(0.5, 0.2, 1), RGB(1, 0.15, 0.65), RGB(1, 1, 1)]
+        return VStack(spacing: 6) {
+            HStack {
+                ForEach(settings.lights.indices, id: \.self) { i in
+                    Button("Light \(i + 1)") { selected = i }
+                        .font(.caption2).buttonStyle(.bordered)
+                        .tint(selected == i ? .white : .gray)
+                }
+                Spacer()
+                ColorPicker("Room", selection: Binding(
+                    get: { settings.ambient.color }, set: { settings.ambient = RGB($0) }),
+                    supportsOpacity: false).font(.caption2).fixedSize()
+            }
+            if settings.lights.indices.contains(selected) {
+                HStack {
+                    ForEach(swatches.indices, id: \.self) { i in
+                        Button { light(\.color).wrappedValue = swatches[i] } label: {
+                            Circle().fill(swatches[i].color).frame(width: 26, height: 26)
+                        }.buttonStyle(.plain)
+                    }
+                    ColorPicker("", selection: Binding(
+                        get: { light(\.color).wrappedValue.color },
+                        set: { light(\.color).wrappedValue = RGB($0) }), supportsOpacity: false).labelsHidden()
+                }
+            }
+        }.padding(.horizontal, 10)
     }
 
     private var controls: some View {
@@ -63,7 +96,9 @@ struct DepthStudioView: View {
     private var previewArea: some View {
         ZStack {
             Color.black
-            if let shown {
+            if view == 5, let shown, let depthMap {
+                DepthMeshView(image: shown, depth: depthMap, relief: settings.normalStrength)
+            } else if let shown {
                 Image(decorative: shown, scale: 1).resizable().scaledToFit()
                     .overlay(GeometryReader { geo in handles(geo.size) })
             }
@@ -228,8 +263,9 @@ struct DepthStudioView: View {
         guard let frame else { return }
         guard let clip, let relighter else { shown = frame; return }
         do {
-            shown = try relighter.preview(frame, depth: clip.map(clip.index(at: seconds)),
-                                          settings: settings, view: view)
+            let map = try clip.map(clip.index(at: seconds))
+            depthMap = map
+            shown = try relighter.preview(frame, depth: map, settings: settings, view: view == 5 ? 0 : view)
         } catch { message = error.localizedDescription }
     }
 
@@ -257,7 +293,7 @@ struct DepthStudioView: View {
 
     private func export() {
         guard let video, let clip else { return }
-        let settings = settings, view = view
+        let settings = settings, view = view == 5 ? 0 : view
         progress = 0; result = nil
         UIApplication.shared.isIdleTimerDisabled = true
         Task {
