@@ -64,12 +64,25 @@ jobs:
             echo "$name from $src"
           done
 
+      - name: Bundle depth model
+        run: |
+          set -euo pipefail
+          base=https://huggingface.co/apple/coreml-depth-anything-v2-small/resolve/main/DepthAnythingV2SmallF16.mlpackage
+          pkg=tmp/DepthAnythingV2SmallF16.mlpackage
+          for file in Manifest.json Data/com.apple.CoreML/model.mlmodel Data/com.apple.CoreML/weights/weight.bin; do
+            mkdir -p "$pkg/$(dirname "$file")"
+            curl -fL --retry 3 -o "$pkg/$file" "$base/$file"
+          done
+          test "$(stat -f %z "$pkg/Data/com.apple.CoreML/weights/weight.bin")" -gt 20000000
+          mkdir -p DepthModel
+          xcrun coremlcompiler compile "$pkg" DepthModel
+
       - name: Create app icon
         run: |
           set -euo pipefail
           set_dir=Sources/Assets.xcassets/AppIcon.appiconset
           mkdir -p "$set_dir"
-          sips -s format png -z 1024 1024 IMG_6055.png --out "$set_dir/AppIcon.png"
+          cp AppIcon.png "$set_dir/AppIcon.png"
           echo '{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}' > "$set_dir/Contents.json"
 
       - name: Generate Xcode project
