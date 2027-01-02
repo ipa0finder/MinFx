@@ -36,7 +36,7 @@ final class DepthEngine {
         request.imageCropAndScaleOption = .scaleFill
     }
 
-    private static func luma(_ frame: CVPixelBuffer, width: Int, height: Int) -> [Float] {
+    static func luma(_ frame: CVPixelBuffer, width: Int, height: Int) -> [Float] {
         CVPixelBufferLockBaseAddress(frame, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
         var out = [Float](repeating: 0, count: width * height)
