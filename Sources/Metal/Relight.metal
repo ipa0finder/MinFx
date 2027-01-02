@@ -6,21 +6,49 @@ struct Uniforms { float4 ambient, fog, fogShape, gray, info; };
 
 constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
 
-// Joint bilateral upsample: low-res depth follows the edges of the full-res image.
+// Joint bilateral upsample from exact low-res texels, so depth edges follow image edges.
 kernel void depthUpsample(texture2d<float, access::sample> image [[texture(0)]],
                           texture2d<float, access::sample> low [[texture(1)]],
                           texture2d<float, access::write> out [[texture(2)]],
                           uint2 gid [[thread_position_in_grid]]) {
     float2 uv = (float2(gid) + 0.5) / float2(out.get_width(), out.get_height());
-    float2 texel = 1.0 / float2(low.get_width(), low.get_height());
+    int2 lowSize = int2(low.get_width(), low.get_height());
+    float2 p = uv * float2(lowSize) - 0.5;
+    int2 nearest = int2(floor(p + 0.5));
     float3 center = image.sample(linearClamp, uv).rgb;
     float sum = 0, total = 0;
-    for (int y = -2; y <= 2; y++) {
-        for (int x = -2; x <= 2; x++) {
-            float2 p = uv + float2(x, y) * texel;
-            float3 d = image.sample(linearClamp, p).rgb - center;
-            float w = exp(-float(x * x + y * y) / 4.0 - dot(d, d) * 40.0) + 1e-5;
-            sum += low.sample(linearClamp, p).r * w;
+    for (int y = -3; y <= 3; y++) {
+        for (int x = -3; x <= 3; x++) {
+            int2 t = clamp(nearest + int2(x, y), int2(0), lowSize - 1);
+            float3 diff = image.sample(linearClamp, (float2(t) + 0.5) / float2(lowSize)).rgb - center;
+            float2 off = float2(t) - p;
+            float spatial = exp(-dot(off, off) / 3.0);
+            float w = spatial * (exp(-dot(diff, diff) * 150.0) + 0.00001);
+            sum += low.read(uint2(t)).r * w;
+            total += w;
+        }
+    }
+    out.write(float4(sum / max(total, 1e-9)), gid);
+}
+
+// Edge-preserving smoothing used only for normals.
+kernel void depthSmooth(texture2d<float, access::sample> image [[texture(0)]],
+                        texture2d<float, access::sample> depth [[texture(1)]],
+                        texture2d<float, access::write> out [[texture(2)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    float2 size = float2(out.get_width(), out.get_height());
+    float2 uv = (float2(gid) + 0.5) / size;
+    float2 step = max(1.0, size.x / 500.0) / size;
+    float3 center = image.sample(linearClamp, uv).rgb;
+    float d = depth.sample(linearClamp, uv).r;
+    float sum = 0, total = 0;
+    for (int y = -3; y <= 3; y++) {
+        for (int x = -3; x <= 3; x++) {
+            float2 q = uv + float2(x, y) * step;
+            float value = depth.sample(linearClamp, q).r;
+            float3 diff = image.sample(linearClamp, q).rgb - center;
+            float w = exp(-float(x * x + y * y) / 8.0 - (value - d) * (value - d) * 600.0 - dot(diff, diff) * 8.0);
+            sum += value * w;
             total += w;
         }
     }
@@ -39,6 +67,7 @@ static float sceneZ(texture2d<float, access::sample> depth, float2 uv, float rel
 kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
                          texture2d<float, access::sample> depth [[texture(1)]],
                          texture2d<float, access::write> out [[texture(2)]],
+                         texture2d<float, access::sample> soft [[texture(3)]],
                          constant Uniforms &u [[buffer(0)]],
                          constant Light *lights [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
@@ -49,15 +78,19 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
     float3 source = image.sample(linearClamp, uv).rgb;
     float d = depth.sample(linearClamp, uv).r;
 
-    // Normals from central differences, a few pixels apart to avoid banding.
+    // Normals: on each axis use the smaller one-sided difference, so silhouettes don't flip them.
     float2 e = float2(max(2.0, size.x / 400.0)) / size;
-    float zl = sceneZ(depth, uv - float2(e.x, 0), relief), zr = sceneZ(depth, uv + float2(e.x, 0), relief);
-    float zu = sceneZ(depth, uv - float2(0, e.y), relief), zd = sceneZ(depth, uv + float2(0, e.y), relief);
-    float z = sceneZ(depth, uv, relief);
-    float3 dx = viewPosition(uv + float2(e.x, 0), zr, aspect) - viewPosition(uv - float2(e.x, 0), zl, aspect);
-    float3 dy = viewPosition(uv + float2(0, e.y), zd, aspect) - viewPosition(uv - float2(0, e.y), zu, aspect);
+    float zc = sceneZ(soft, uv, relief);
+    float right = sceneZ(soft, uv + float2(e.x, 0), relief) - zc, left = zc - sceneZ(soft, uv - float2(e.x, 0), relief);
+    float down = sceneZ(soft, uv + float2(0, e.y), relief) - zc, up = zc - sceneZ(soft, uv - float2(0, e.y), relief);
+    float gx = abs(right) < abs(left) ? right : left;
+    float gy = abs(down) < abs(up) ? down : up;
+    float3 center = viewPosition(uv, zc, aspect);
+    float3 dx = viewPosition(uv + float2(e.x, 0), zc + gx, aspect) - center;
+    float3 dy = viewPosition(uv + float2(0, e.y), zc + gy, aspect) - center;
     float3 n = normalize(cross(dy, dx));
     if (n.z > 0) n = -n;
+    float z = sceneZ(depth, uv, relief);
 
     if (view == 1 || view == 2) {
         float g = saturate((d - u.gray.y) / max(u.gray.x - u.gray.y, 0.001));
@@ -75,8 +108,15 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
     float3 base = pow(source, float3(2.2));
     float3 p = viewPosition(uv, z, aspect);
     float3 v = normalize(-p);
-    float3 color = base * pow(u.ambient.rgb, float3(2.2)) * u.ambient.a;
-    float edge = saturate((z - min(min(zl, zr), min(zu, zd))) * -4.0 + (max(max(zl, zr), max(zu, zd)) - z) * 4.0);
+    float3 diffuseLight = pow(u.ambient.rgb, float3(2.2)) * u.ambient.a;
+    float3 highlights = 0;
+    // Pure black ink gets no added light.
+    float ink = smoothstep(0.002, 0.02, dot(base, float3(0.2126, 0.7152, 0.0722)));
+    // Edge only on the near side of a depth step, about two pixels wide.
+    float2 o = float2(max(1.5, size.x / 640.0)) / size;
+    float behind = max(max(sceneZ(depth, uv - float2(o.x, 0), relief), sceneZ(depth, uv + float2(o.x, 0), relief)),
+                       max(sceneZ(depth, uv - float2(0, o.y), relief), sceneZ(depth, uv + float2(0, o.y), relief)));
+    float edge = saturate((behind - z - 0.08) * 6.0);
     float3 glow = 0;
     int count = int(u.info.y);
     for (int i = 0; i < count; i++) {
@@ -106,14 +146,16 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
 
         float diffuse = saturate((dot(n, l) + 0.15) / 1.15);
         float specular = pow(saturate(dot(n, normalize(l + v))), 32.0) * light.shape.y;
-        float rim = (pow(1.0 - saturate(dot(n, v)), 3.0) + edge) * light.shape.z * 0.5;
-        color += (base * diffuse + specular * diffuse) * power * shadow + rim * power * (0.15 + base);
+        float rim = (pow(1.0 - saturate(dot(n, v)), 5.0) * 0.35 + edge) * light.shape.z * 0.5;
+        diffuseLight += diffuse * power * shadow;
+        highlights += specular * diffuse * power * shadow + rim * power * (base + 0.06);
         float2 away = (uv - light.position.xy) * float2(aspect, 1);
         glow += pow(light.color.rgb, float3(2.2)) * light.color.a * exp(-dot(away, away) * 10.0);
     }
+    float3 color = base * diffuseLight + highlights * ink;
     float haze = 1.0 - exp(-u.fog.a * max(0.0, (1.0 - d) - u.fogShape.x) * u.fogShape.y);
     color = mix(color, pow(u.fog.rgb, float3(2.2)) * 0.5, float3(saturate(haze)));
-    color += glow * u.fogShape.z * (0.04 + u.fog.a * 0.2);
+    color += glow * u.fogShape.z * (0.03 * ink + u.fog.a * 0.2);
     color = color / (1.0 + max(color - 1.0, float3(0)));
     float3 lit = pow(saturate(color), float3(1.0 / 2.2));
     if (view == 4 && uv.x < 0.5) lit = source;
