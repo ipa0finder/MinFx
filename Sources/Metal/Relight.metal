@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct Light { float4 position, color, shape; };
-struct Uniforms { float4 ambient, fog, fogShape, gray, info; };
+struct Uniforms { float4 ambient, fog, fogShape, gray, info, mask; };
 
 constexpr sampler linearClamp(filter::linear, address::clamp_to_edge);
 
@@ -68,6 +68,7 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
                          texture2d<float, access::sample> depth [[texture(1)]],
                          texture2d<float, access::write> out [[texture(2)]],
                          texture2d<float, access::sample> soft [[texture(3)]],
+                         texture2d<float, access::sample> subject [[texture(4)]],
                          constant Uniforms &u [[buffer(0)]],
                          constant Light *lights [[buffer(1)]],
                          uint2 gid [[thread_position_in_grid]]) {
@@ -92,12 +93,23 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
     if (n.z > 0) n = -n;
     float z = sceneZ(depth, uv, relief);
 
+    // m = how much this pixel belongs to the masked area (1 when the mask is off).
+    float m = 1;
+    if (u.mask.x > 0.5) {
+        float s = u.mask.x > 1.5 ? smoothstep(u.mask.z - u.mask.w, u.mask.z + u.mask.w, d)
+                                 : subject.sample(linearClamp, uv).r;
+        m = u.mask.y > 0.5 ? 1 - s : s;
+    }
+    if (view == 6) {
+        out.write(float4(float3(m), 1), gid);
+        return;
+    }
     if (view == 1 || view == 2) {
         float g = saturate((d - u.gray.y) / max(u.gray.x - u.gray.y, 0.001));
         g = pow(g, u.gray.z);
         if (u.gray.w > 0.5) g = 1 - g;
         float3 heat = saturate(float3(1.5 - abs(4 * g - 3), 1.5 - abs(4 * g - 2), 1.5 - abs(4 * g - 1)));
-        out.write(float4(view == 1 ? float3(g) : heat, 1), gid);
+        out.write(float4((view == 1 ? float3(g) : heat) * m, 1), gid);
         return;
     }
     if (view == 3) {
@@ -129,7 +141,7 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
         float3 l = toLight / max(span, 0.001);
         float r = max(light.shape.x, 0.05);
         float falloff = directional ? 1.0 : 1.0 / (1.0 + span * span / (r * r));
-        float3 power = pow(light.color.rgb, float3(2.2)) * light.color.a * falloff;
+        float3 power = pow(light.color.rgb, float3(2.2)) * light.color.a * falloff * m;
 
         // Screen-space shadow: march towards the light and look for something in front.
         float hits = 0;
@@ -155,7 +167,7 @@ kernel void relightFrame(texture2d<float, access::sample> image [[texture(0)]],
     float3 color = base * diffuseLight + highlights * ink;
     float haze = 1.0 - exp(-u.fog.a * max(0.0, (1.0 - d) - u.fogShape.x) * u.fogShape.y);
     color = mix(color, pow(u.fog.rgb, float3(2.2)) * 0.5, float3(saturate(haze)));
-    color += glow * u.fogShape.z * (0.03 * ink + u.fog.a * 0.2);
+    color += glow * m * u.fogShape.z * (0.03 * ink + u.fog.a * 0.2);
     color = color / (1.0 + max(color - 1.0, float3(0)));
     float3 lit = pow(saturate(color), float3(1.0 / 2.2));
     if (view == 4 && uv.x < 0.5) lit = source;
